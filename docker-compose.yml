@@ -1,10 +1,21 @@
 services:
   mtld:
     build: .
-    ports:
-      - "5000:5000"
-    volumes:
-      - ./data:/app/data
+    container_name: mtld
+    restart: unless-stopped
     environment:
       - CACHE_PATH=/app/data/mtld_cache
+      - PYTHONUNBUFFERED=1
+    volumes:
+      - ./public:/app:ro
+      - ./data:/app/data
+
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    container_name: tunnel-mtld
     restart: unless-stopped
+    depends_on:
+      - mtld
+    command: tunnel run --token ${TUNNEL_TOKEN}
+    environment:
+      - TUNNEL_TOKEN=${TUNNEL_TOKEN}
