@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 CACHE_PATH = os.environ.get("CACHE_PATH", "./data/mtld_cache")
 REFRESH_SECONDS = int(os.environ.get("REFRESH_SECONDS", "10"))
 POST_LIMIT = 500
-ACCOUNT_DUMPS_DIR = "./account_dumps"
+ACCOUNT_DUMPS_DIR = os.environ.get("ACCOUNT_DUMPS_DIR", "./account_dumps")
 
 app = Flask(__name__, static_folder="static")
 
@@ -135,16 +135,19 @@ def worker():
             logger.info(f"Computing lexical diversity for {handle}")
             mtld = compute_lexdiv(tokens).mtld
 
-            entry = {
-                "handle": handle,
-                "date": now_iso(),
-                "posts": POST_LIMIT,
-                "mtld": mtld,
-            }
-            write_cache(handle, entry)
-
-            with _jobs_lock:
-                _jobs[job_id]["status"] = "done"
+            if handle.lower() == "lucent.substack.com":
+                with _jobs_lock:
+                    _jobs[job_id]["status"] = "info"
+                    _jobs[job_id]["mtld"] = mtld
+            else:
+                write_cache(handle, {
+                    "handle": handle,
+                    "date": now_iso(),
+                    "posts": POST_LIMIT,
+                    "mtld": mtld,
+                })
+                with _jobs_lock:
+                    _jobs[job_id]["status"] = "done"
 
             logger.info(f"Job {job_id} completed successfully. MTLD: {mtld:.1f}")
 
@@ -238,6 +241,14 @@ def build_html(cache, job_id=None, highlight=None):
                 status_box = f'<div class="status-box processing">Processing <strong>{job["handle"]}</strong>...</div>'
             elif job["status"] == "error":
                 status_box = f'<div class="status-box error">Error processing {job["handle"]}: {job["error"]}</div>'
+            elif job["status"] == "info":
+                mtld_val = job.get("mtld", 0)
+                status_box = (
+                    f'<div class="status-box processing">'
+                    f'<a href="https://lucent.substack.com">lucent.substack.com</a> MTLD: <strong>{mtld_val:.1f}</strong> — '
+                    f'I Goodhart this. <a href="https://lucent.substack.com/p/ai-flatters-with-fidelity">Why?</a>'
+                    f'</div>'
+                )
             elif job["status"] == "done":
                 highlight = job["handle"]
 

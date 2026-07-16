@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+
 REPO_NAME="$1"	# e.g. lucent.bsky.social
 LIMIT="${2:-}"	# optional: number of latest posts to keep
-ACCOUNT_DUMPS_DIR="./account_dumps"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ACCOUNT_DUMPS_DIR="${ACCOUNT_DUMPS_DIR:-$SCRIPT_DIR/account_dumps}"
+mkdir -p "$ACCOUNT_DUMPS_DIR"
+
+# Work in a temp directory so we don't need the app dir to be writable
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
+cd "$WORK_DIR"
 
 echo "[fetch_repo.sh] Starting fetch for $REPO_NAME (limit: ${LIMIT:-all})"
 
@@ -22,8 +30,8 @@ echo "[fetch_repo.sh] Unpacking $LATEST_FILE..."
 goat repo unpack "$LATEST_FILE"
 
 echo "[fetch_repo.sh] Resolving DID..."
-DID_DIR="$(goat resolve "$REPO_NAME" 2>&1 | jq -r .id)"
-if [ "$DID_DIR" = "null" ] || [ -z "$DID_DIR" ]; then
+DID_DIR="$(goat resolve "$REPO_NAME" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))' 2>/dev/null || true)"
+if [ -z "$DID_DIR" ]; then
   echo "[fetch_repo.sh] ERROR: Username not found: $REPO_NAME" >&2
   exit 1
 fi
@@ -50,9 +58,9 @@ fi
 
 echo "[fetch_repo.sh] Extracting posts..."
 if [ -n "$LIMIT" ]; then
-  python3 bluesky-tools/thread_replies.py "$DID_DIR" "$LIMIT" > "$ACCOUNT_DUMPS_DIR/$REPO_NAME.txt"
+  python3 "$SCRIPT_DIR/bluesky-tools/thread_replies.py" "$DID_DIR" "$LIMIT" > "$ACCOUNT_DUMPS_DIR/$REPO_NAME.txt"
 else
-  python3 bluesky-tools/thread_replies.py "$DID_DIR" > "$ACCOUNT_DUMPS_DIR/$REPO_NAME.txt"
+  python3 "$SCRIPT_DIR/bluesky-tools/thread_replies.py" "$DID_DIR" > "$ACCOUNT_DUMPS_DIR/$REPO_NAME.txt"
 fi
 
 echo "[fetch_repo.sh] Cleaning up..."

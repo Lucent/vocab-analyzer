@@ -1,19 +1,43 @@
+x-logging: &logging
+  driver: local
+  options:
+    max-size: 100m
+    max-file: 5
+
 services:
   mtld:
     build: .
-    container_name: mtld
     restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
+    logging: *logging
+    user: "1000:1000"
     environment:
-      - CACHE_PATH=/app/data/mtld_cache
       - PYTHONUNBUFFERED=1
+      - PYTHONDONTWRITEBYTECODE=1   # keeps the ro code mount free of __pycache__
+      - HOME=/tmp
+      - CACHE_PATH=/app/data/mtld_cache
+      - ACCOUNT_DUMPS_DIR=/app/data/account_dumps
     volumes:
       - ./public:/app:ro
       - ./data:/app/data
 
   tunnel:
     image: cloudflare/cloudflared:latest
-    container_name: tunnel-mtld
     restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
+    logging: *logging
     depends_on:
       - mtld
     command: tunnel run --token ${TUNNEL_TOKEN}

@@ -9,20 +9,21 @@ Analyzes lexical diversity of Bluesky accounts using MTLD (Measure of Textual Le
 - Caches results and displays a sortable leaderboard
 - Queue system for background processing
 
-## Deploy with Docker
+## Deploy
 
 ```bash
-docker-compose up -d
+git submodule update --init
+cp .env.example .env   # add your Cloudflare tunnel token
+docker compose up -d --build
 ```
 
-Access at http://localhost:5000
+Served through the Cloudflare tunnel; the app itself listens on port 5000 inside the compose network.
 
-## Manual deployment
+## Run locally
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
-python -m spacy download en_core_web_lg
-python app.py
+pip install -r requirements.txt   # includes the spacy model
+cd public && python app.py
 ```
