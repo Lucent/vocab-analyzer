@@ -9,5 +9,5 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 WORKDIR /app
-EXPOSE 5000
-CMD ["gunicorn", "-w", "1", "--threads", "4", "-b", "0.0.0.0:5000", "--access-logfile", "-", "--error-logfile", "-", "app:app"]
+EXPOSE 80
+CMD ["gunicorn", "-w", "1", "--threads", "4", "-b", "0.0.0.0:80", "--access-logfile", "-", "--error-logfile", "-", "app:app"]

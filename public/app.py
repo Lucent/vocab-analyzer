@@ -4,6 +4,7 @@ app.py — Bluesky MTLD analyzer with background queue + Substack analyzer
 """
 import hashlib
 import html
+import json
 import logging
 import os
 import queue
@@ -11,14 +12,14 @@ import re
 import shelve
 import subprocess
 import sys
+import tempfile
 import threading
 import datetime as dt
+from types import SimpleNamespace
 from urllib.parse import urlparse
 
 import requests
 from flask import Flask, redirect, request, url_for
-
-from my_ld import preprocess_text, compute_lexdiv
 
 # Configure logging
 logging.basicConfig(
@@ -40,6 +41,27 @@ _queue = queue.Queue()
 _jobs = {}  # job_id -> {"status": "queued"|"processing"|"done"|"error", "handle": str, "error": str|None, "position": int}
 _jobs_lock = threading.RLock()  # Use RLock to allow reentrant locking
 _cache_lock = threading.Lock()  # Lock for cache access
+_analyze_lock = threading.Lock()  # One spacy subprocess at a time
+
+
+def run_analysis(path):
+    """Analyze a text file in a subprocess so the 700 MB spacy model isn't resident."""
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "my_ld.py")
+    with _analyze_lock:
+        result = subprocess.run([sys.executable, script, path], capture_output=True, text=True)
+    if result.returncode != 0:
+        logger.error(f"my_ld.py failed: {result.stderr.strip()[-500:]}")
+        raise ValueError("Analysis failed; text may be too short")
+    return SimpleNamespace(**json.loads(result.stdout.splitlines()[-1]))
+
+
+def analyze_text(text):
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+        f.write(text)
+    try:
+        return run_analysis(f.name)
+    finally:
+        os.unlink(f.name)
 
 
 def now_iso():
@@ -126,14 +148,8 @@ def worker():
             logger.info(f"Fetching posts for {handle} (limit: {POST_LIMIT})")
             textfile = fetch_with_bash(handle, POST_LIMIT)
 
-            logger.info(f"Reading text file: {textfile}")
-            text = open(textfile, "r", encoding="utf-8").read()
-
-            logger.info(f"Preprocessing text for {handle}")
-            tokens = preprocess_text(text)
-
             logger.info(f"Computing lexical diversity for {handle}")
-            mtld = compute_lexdiv(tokens).mtld
+            mtld = run_analysis(textfile).mtld
 
             if handle.lower() == "lucent.substack.com":
                 with _jobs_lock:
@@ -183,13 +199,14 @@ def build_table_rows(cache, highlight=None):
     return "\n".join(rows)
 
 
-HTML_TEMPLATE = """<!doctype html>
+PAGE_TEMPLATE = """<!doctype html>
 <html lang="en">
 <head>
-<title>MTLD Results for Bluesky accounts</title>
+<title>Lexical Diversity Analyzer</title>
 {meta_refresh}
 <style>
-  body {{ font-family: sans-serif; margin: 2em; }}
+  body {{ font-family: sans-serif; margin: 2em auto; max-width: 800px; padding: 0 1em; }}
+  h1 {{ font-size: 1.4em; }}
   table {{ border-collapse: collapse; width: 100%; }}
   th, td {{ border: 1px solid #ccc; padding: 6px 10px; text-align: left; }}
   th {{ background: #eee; }}
@@ -198,18 +215,54 @@ HTML_TEMPLATE = """<!doctype html>
   .status-box {{ padding: 1em; margin: 1em 0; border-radius: 4px; }}
   .queued {{ background: #e0e0e0; }}
   .processing {{ background: #fff3cd; }}
-  .error {{ background: #ffcccc; }}
+  .error {{ background: #ffcccc; padding: 1em; border-radius: 4px; }}
+  .meta {{ color: #666; margin-bottom: 1.5em; }}
+  .bar-container {{ margin: 1em 0; }}
+  .bar-track {{ border-radius: 4px; height: 28px; position: relative; background: linear-gradient(90deg, #b91c1c, #fbbf24 50%, #15803d); }}
+  .bar-mask {{ position: absolute; right: 0; top: 0; height: 100%; background: #e0e0e0; border-radius: 0 4px 4px 0; }}
+  .bar-value {{ position: absolute; top: 50%; transform: translateY(-50%); color: white; font-weight: bold; font-size: 0.9em; text-shadow: 0 1px 2px rgba(0,0,0,0.5); }}
+  .bar-label {{ display: flex; justify-content: space-between; font-size: 0.85em; color: #333; margin-top: 4px; }}
+  .measure {{ margin: 1.5em 0; }}
+  .measure-name {{ font-weight: bold; margin-bottom: 0.3em; }}
+  .measure-desc {{ font-size: 0.9em; color: #555; margin-bottom: 0.5em; }}
+  .stats {{ background: #f5f5f5; padding: 1em; border-radius: 4px; margin-top: 1.5em; }}
+  .input-section {{ margin-bottom: 1.5em; }}
+  .section-title {{ font-weight: bold; margin-bottom: 0.5em; color: #333; }}
+  input[type="text"] {{ width: 100%; padding: 8px; box-sizing: border-box; }}
+  textarea {{ width: 100%; padding: 8px; box-sizing: border-box; font-family: inherit; resize: vertical; }}
+  button {{ padding: 8px 20px; margin-top: 0.5em; cursor: pointer; }}
 </style>
 </head>
 <body>
-<h1>MTLD Results for Bluesky accounts</h1>
-<p>
+<h1>Lexical Diversity Analyzer</h1>
+
+<div class="input-section">
+  <div class="section-title">Analyze a Bluesky account</div>
   <form action="/mtld" method="get">
     <input type="text" name="handle" placeholder="jay.bsky.team" required>
-    <button type="submit">Analyze</button>
+    <button type="submit">Analyze Account</button>
   </form>
-</p>
-{status_box}
+</div>
+
+<div class="input-section">
+  <div class="section-title">Analyze a Substack article</div>
+  <form action="/substack" method="get">
+    <input type="text" name="url" placeholder="https://example.substack.com/p/article-slug" value="{url_value}">
+    <button type="submit">Analyze URL</button>
+  </form>
+</div>
+
+<div class="input-section">
+  <div class="section-title">Analyze pasted text</div>
+  <form action="/substack" method="post">
+    <textarea name="text" rows="8" placeholder="Paste your text here...">{text_value}</textarea>
+    <button type="submit">Analyze Text</button>
+  </form>
+</div>
+
+{content}
+
+<h2>Top Bluesky accounts</h2>
 <table>
 <tr><th>Handle</th><th>MTLD</th><th>Posts</th><th>Last Pull</th></tr>
 {table_rows}
@@ -219,9 +272,22 @@ HTML_TEMPLATE = """<!doctype html>
 </html>"""
 
 
-def build_html(cache, job_id=None, highlight=None):
+def build_page(cache, content="", meta_refresh="", url_value="", text_value="", highlight=None):
+    return PAGE_TEMPLATE.format(
+        meta_refresh=meta_refresh,
+        content=content,
+        url_value=html.escape(url_value),
+        text_value=html.escape(text_value),
+        table_rows=build_table_rows(cache, highlight),
+    )
+
+
+@app.route("/")
+def index():
+    job_id = request.args.get("job")
+    highlight = request.args.get("hl")
     meta_refresh = ""
-    status_box = ""
+    content = ""
 
     if job_id:
         with _jobs_lock:
@@ -233,17 +299,17 @@ def build_html(cache, job_id=None, highlight=None):
                 meta_refresh = f'<meta http-equiv="refresh" content="{REFRESH_SECONDS}">'
                 ahead = pos - 1
                 if ahead > 0:
-                    status_box = f'<div class="status-box queued">Queued: <strong>{job["handle"]}</strong> — {ahead} request{"s" if ahead != 1 else ""} ahead of you</div>'
+                    content = f'<div class="status-box queued">Queued: <strong>{job["handle"]}</strong> — {ahead} request{"s" if ahead != 1 else ""} ahead of you</div>'
                 else:
-                    status_box = f'<div class="status-box queued">Queued: <strong>{job["handle"]}</strong> — you\'re next</div>'
+                    content = f'<div class="status-box queued">Queued: <strong>{job["handle"]}</strong> — you\'re next</div>'
             elif job["status"] == "processing":
                 meta_refresh = f'<meta http-equiv="refresh" content="{REFRESH_SECONDS}">'
-                status_box = f'<div class="status-box processing">Processing <strong>{job["handle"]}</strong>...</div>'
+                content = f'<div class="status-box processing">Processing <strong>{job["handle"]}</strong>...</div>'
             elif job["status"] == "error":
-                status_box = f'<div class="status-box error">Error processing {job["handle"]}: {job["error"]}</div>'
+                content = f'<div class="status-box error">Error processing {job["handle"]}: {job["error"]}</div>'
             elif job["status"] == "info":
                 mtld_val = job.get("mtld", 0)
-                status_box = (
+                content = (
                     f'<div class="status-box processing">'
                     f'<a href="https://lucent.substack.com">lucent.substack.com</a> MTLD: <strong>{mtld_val:.1f}</strong> — '
                     f'I Goodhart this. <a href="https://lucent.substack.com/p/ai-flatters-with-fidelity">Why?</a>'
@@ -252,20 +318,7 @@ def build_html(cache, job_id=None, highlight=None):
             elif job["status"] == "done":
                 highlight = job["handle"]
 
-    rows = build_table_rows(cache, highlight)
-    return HTML_TEMPLATE.format(
-        meta_refresh=meta_refresh,
-        status_box=status_box,
-        table_rows=rows,
-    )
-
-
-@app.route("/")
-def index():
-    job_id = request.args.get("job")
-    hl = request.args.get("hl")
-    cache = read_cache()
-    return build_html(cache, job_id=job_id, highlight=hl)
+    return build_page(read_cache(), content=content, meta_refresh=meta_refresh, highlight=highlight)
 
 
 @app.route("/mtld", methods=["GET"])
@@ -377,56 +430,6 @@ def strip_html(html_text):
     return text
 
 
-SUBSTACK_TEMPLATE = """<!doctype html>
-<html lang="en">
-<head>
-<title>Lexical Diversity Analyzer</title>
-<style>
-  body {{ font-family: sans-serif; margin: 2em; max-width: 800px; }}
-  h1 {{ font-size: 1.4em; }}
-  .meta {{ color: #666; margin-bottom: 1.5em; }}
-  .bar-container {{ margin: 1em 0; }}
-  .bar-track {{ border-radius: 4px; height: 28px; position: relative; background: linear-gradient(90deg, #b91c1c, #fbbf24 50%, #15803d); }}
-  .bar-mask {{ position: absolute; right: 0; top: 0; height: 100%; background: #e0e0e0; border-radius: 0 4px 4px 0; }}
-  .bar-value {{ position: absolute; top: 50%; transform: translateY(-50%); color: white; font-weight: bold; font-size: 0.9em; text-shadow: 0 1px 2px rgba(0,0,0,0.5); }}
-  .bar-label {{ display: flex; justify-content: space-between; font-size: 0.85em; color: #333; margin-top: 4px; }}
-  .measure {{ margin: 1.5em 0; }}
-  .measure-name {{ font-weight: bold; margin-bottom: 0.3em; }}
-  .measure-desc {{ font-size: 0.9em; color: #555; margin-bottom: 0.5em; }}
-  .stats {{ background: #f5f5f5; padding: 1em; border-radius: 4px; margin-top: 1.5em; }}
-  .input-section {{ margin-bottom: 2em; padding-bottom: 1.5em; border-bottom: 1px solid #ddd; }}
-  .input-section:last-of-type {{ border-bottom: none; }}
-  .section-title {{ font-weight: bold; margin-bottom: 0.5em; color: #333; }}
-  input[type="text"] {{ width: 100%; padding: 8px; box-sizing: border-box; }}
-  textarea {{ width: 100%; padding: 8px; box-sizing: border-box; font-family: inherit; resize: vertical; }}
-  button {{ padding: 8px 20px; margin-top: 0.5em; cursor: pointer; }}
-  .error {{ background: #ffcccc; padding: 1em; border-radius: 4px; }}
-</style>
-</head>
-<body>
-<h1>Lexical Diversity Analyzer</h1>
-
-<div class="input-section">
-  <div class="section-title">Analyze a Substack article</div>
-  <form action="/substack" method="get">
-    <input type="text" name="url" placeholder="https://example.substack.com/p/article-slug" value="{url_value}">
-    <button type="submit">Analyze URL</button>
-  </form>
-</div>
-
-<div class="input-section">
-  <div class="section-title">Or paste your own text</div>
-  <form action="/substack" method="post">
-    <textarea name="text" rows="12" placeholder="Paste your text here...">{text_value}</textarea>
-    <button type="submit">Analyze Text</button>
-  </form>
-</div>
-
-{content}
-</body>
-</html>"""
-
-
 def bar_html(name, desc, value, low, high, low_label, high_label, invert=False, fmt=".2f"):
     """Generate a bar chart for a measure."""
     # Clamp and calculate percentage
@@ -535,11 +538,10 @@ def substack_route():
             content = '<div class="error">Please paste some text to analyze.</div>'
         else:
             try:
-                tokens = preprocess_text(text)
-                if len(tokens) < 50:
-                    raise ValueError(f"Too few tokens ({len(tokens)}) after preprocessing. Need at least 50.")
+                ld_result = analyze_text(text)
+                if ld_result.ntokens < 50:
+                    raise ValueError(f"Too few tokens ({ld_result.ntokens}) after preprocessing. Need at least 50.")
 
-                ld_result = compute_lexdiv(tokens)
                 word_count = len(text.split())
                 content = text_results_html(ld_result, word_count)
 
@@ -564,12 +566,11 @@ def substack_route():
                     raise ValueError("Article has no content")
 
                 plain_text = strip_html(body_html)
-                tokens = preprocess_text(plain_text)
+                ld_result = analyze_text(plain_text)
 
-                if len(tokens) < 50:
-                    raise ValueError(f"Too few tokens ({len(tokens)}) after preprocessing. Need at least 50.")
+                if ld_result.ntokens < 50:
+                    raise ValueError(f"Too few tokens ({ld_result.ntokens}) after preprocessing. Need at least 50.")
 
-                ld_result = compute_lexdiv(tokens)
                 content = substack_results_html(article, ld_result)
 
             except requests.HTTPError as e:
@@ -580,11 +581,7 @@ def substack_route():
                 logger.exception("Substack analysis failed")
                 content = f'<div class="error">Error: {e}</div>'
 
-    return SUBSTACK_TEMPLATE.format(
-        url_value=html.escape(url),
-        text_value=html.escape(text),
-        content=content
-    )
+    return build_page(read_cache(), content=content, url_value=url, text_value=text)
 
 
 if __name__ == "__main__":

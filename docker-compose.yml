@@ -1,3 +1,5 @@
+name: vocab-analyzer
+
 x-logging: &logging
   driver: local
   options:
@@ -5,7 +7,7 @@ x-logging: &logging
     max-file: 5
 
 services:
-  mtld:
+  app:
     build: .
     restart: unless-stopped
     read_only: true
@@ -17,6 +19,8 @@ services:
       - /tmp
     logging: *logging
     user: "1000:1000"
+    sysctls:
+      - net.ipv4.ip_unprivileged_port_start=80   # lets the unprivileged user bind :80
     environment:
       - PYTHONUNBUFFERED=1
       - PYTHONDONTWRITEBYTECODE=1   # keeps the ro code mount free of __pycache__
@@ -39,7 +43,7 @@ services:
       - /tmp
     logging: *logging
     depends_on:
-      - mtld
+      - app
     command: tunnel run --token ${TUNNEL_TOKEN}
     environment:
       - TUNNEL_TOKEN=${TUNNEL_TOKEN}

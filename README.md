@@ -17,7 +17,7 @@ cp .env.example .env   # add your Cloudflare tunnel token
 docker compose up -d --build
 ```
 
-Served through the Cloudflare tunnel; the app itself listens on port 5000 inside the compose network.
+Served through the Cloudflare tunnel; the app listens on `app:80` inside the compose network.
 
 ## Run locally
 

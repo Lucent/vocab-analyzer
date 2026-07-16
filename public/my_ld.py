@@ -3,7 +3,7 @@
 my_ld.py — reusable lexical diversity analyzer
 """
 
-import re, spacy, sys
+import json, re, spacy, sys
 from collections import Counter
 from taaled import ld
 from ftfy import fix_text
@@ -44,8 +44,7 @@ def main():
 	if limit and len(tokens) > limit:
 		tokens = tokens[:limit]
 	lexdiv = compute_lexdiv(tokens)
-	for key, value in lexdiv.__dict__.items():
-		print(f"{key}: {value}")
+	print(json.dumps(lexdiv.vald))
 
 if __name__ == "__main__":
 	main()
