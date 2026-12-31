@@ -4,12 +4,14 @@ app.py — Bluesky MTLD analyzer with background queue + Substack analyzer
 """
 import hashlib
 import html
+import ipaddress
 import json
 import logging
 import os
 import queue
 import re
 import shelve
+import socket
 import subprocess
 import sys
 import tempfile
@@ -19,7 +21,7 @@ from types import SimpleNamespace
 from urllib.parse import urlparse
 
 import requests
-from flask import Flask, redirect, request, url_for
+from flask import Flask, abort, redirect, request, url_for
 
 # Configure logging
 logging.basicConfig(
@@ -34,7 +36,10 @@ REFRESH_SECONDS = int(os.environ.get("REFRESH_SECONDS", "10"))
 POST_LIMIT = 500
 ACCOUNT_DUMPS_DIR = os.environ.get("ACCOUNT_DUMPS_DIR", "./account_dumps")
 
+HANDLE = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+")
+
 app = Flask(__name__, static_folder="static")
+app.config["MAX_CONTENT_LENGTH"] = app.config["MAX_FORM_MEMORY_SIZE"] = 2_000_000
 
 # Job queue and state
 _queue = queue.Queue()
@@ -306,7 +311,7 @@ def index():
                 meta_refresh = f'<meta http-equiv="refresh" content="{REFRESH_SECONDS}">'
                 content = f'<div class="status-box processing">Processing <strong>{job["handle"]}</strong>...</div>'
             elif job["status"] == "error":
-                content = f'<div class="status-box error">Error processing {job["handle"]}: {job["error"]}</div>'
+                content = f'<div class="status-box error">Error processing {job["handle"]}: {html.escape(job["error"])}</div>'
             elif job["status"] == "info":
                 mtld_val = job.get("mtld", 0)
                 content = (
@@ -323,8 +328,9 @@ def index():
 
 @app.route("/mtld", methods=["GET"])
 def mtld_route():
-    handle = request.args.get("handle")
-    assert handle, "handle required"
+    handle = request.args.get("handle", "").strip().lstrip("@").lower()
+    if len(handle) > 253 or not HANDLE.fullmatch(handle):
+        abort(400, "That isn't a Bluesky handle. They look like jay.bsky.team.")
 
     logger.info(f"Account requested: {handle}")
 
@@ -335,6 +341,9 @@ def mtld_route():
 
     job_id = job_id_for(handle)
     with _jobs_lock:
+        for waiting, job in _jobs.items():
+            if job["handle"] == handle and job["status"] in ("queued", "processing"):
+                return redirect(url_for("index", job=waiting))
         _jobs[job_id] = {"status": "queued", "handle": handle, "error": None, "position": _queue.qsize() + 1}
 
     _queue.put((job_id, handle))
@@ -356,7 +365,7 @@ def resolve_substack_post_id(post_id):
 
 
 def parse_substack_url(url):
-    """Extract subdomain and slug from a Substack URL.
+    """Extract host and slug from a Substack URL.
 
     Supported formats:
     - lucent.substack.com/p/article-slug
@@ -372,9 +381,7 @@ def parse_substack_url(url):
     if host == 'open.substack.com':
         match = re.search(r'/pub/([^/]+)/p/([^/]+)', path)
         if match:
-            subdomain = match.group(1)
-            slug = match.group(2)
-            return subdomain, slug, f"{subdomain}.substack.com"
+            return f"{match.group(1)}.substack.com", match.group(2)
         raise ValueError(f"Could not parse open.substack.com URL: {url}")
 
     # Handle substack.com/home/post/p-{post_id} by following redirect
@@ -382,36 +389,31 @@ def parse_substack_url(url):
         match = re.search(r'/home/post/p-(\d+)', path)
         if match:
             redirect_url = resolve_substack_post_id(match.group(1))
-            return parse_substack_url(redirect_url)  # Recurse with resolved URL
+            if urlparse(redirect_url).netloc not in ('substack.com', 'www.substack.com'):
+                return parse_substack_url(redirect_url)
         raise ValueError(f"Could not parse substack.com URL: {url}")
-
-    # Handle both lucent.substack.com and custom domains
-    if '.substack.com' in host:
-        subdomain = host.replace('.substack.com', '')
-    else:
-        # For custom domains, use the full host
-        subdomain = host
 
     # Extract slug from path: /p/face-the-ick or /p/face-the-ick/
     match = re.search(r'/p/([^/]+)', path)
     if not match:
         raise ValueError(f"Could not extract article slug from URL: {url}")
-    slug = match.group(1)
-
-    return subdomain, slug, host
+    return host, match.group(1)
 
 
-def fetch_substack_article(subdomain, slug, host):
-    """Fetch article from Substack API."""
-    # Try substack.com subdomain first, fall back to custom domain
-    if '.substack.com' not in host:
-        api_url = f"https://{subdomain}.substack.com/api/v1/posts/{slug}"
-    else:
-        api_url = f"https://{host}/api/v1/posts/{slug}"
+def fetch_substack_article(host, slug):
+    """Fetch article from the publication's Substack API, on its own domain if it has one."""
+    if not HANDLE.fullmatch(host.lower()):
+        raise ValueError("That isn't a Substack address")
+    # The visitor picks the host, so never let it be one on our own network
+    if not all(ipaddress.ip_address(a[4][0]).is_global for a in socket.getaddrinfo(host, 443)):
+        raise ValueError("That isn't a Substack address")
 
+    api_url = f"https://{host}/api/v1/posts/{slug}"
     logger.info(f"Fetching Substack API: {api_url}")
-    resp = requests.get(api_url, timeout=15)
+    resp = requests.get(api_url, timeout=15, allow_redirects=False)
     resp.raise_for_status()
+    if resp.status_code != 200:
+        raise ValueError("No Substack article at that address")
     return resp.json()
 
 
@@ -546,10 +548,10 @@ def substack_route():
                 content = text_results_html(ld_result, word_count)
 
             except ValueError as e:
-                content = f'<div class="error">{e}</div>'
+                content = f'<div class="error">{html.escape(str(e))}</div>'
             except Exception as e:
                 logger.exception("Text analysis failed")
-                content = f'<div class="error">Error: {e}</div>'
+                content = f'<div class="error">Something went wrong. Try again later.</div>'
 
     else:
         # Handle URL (GET request)
@@ -558,8 +560,8 @@ def substack_route():
             pass  # Show empty form
         else:
             try:
-                subdomain, slug, host = parse_substack_url(url)
-                article = fetch_substack_article(subdomain, slug, host)
+                host, slug = parse_substack_url(url)
+                article = fetch_substack_article(host, slug)
 
                 body_html = article.get('body_html', '')
                 if not body_html:
@@ -574,12 +576,12 @@ def substack_route():
                 content = substack_results_html(article, ld_result)
 
             except requests.HTTPError as e:
-                content = f'<div class="error">Failed to fetch article: {e}</div>'
+                content = f'<div class="error">Failed to fetch article: {html.escape(str(e))}</div>'
             except ValueError as e:
-                content = f'<div class="error">{e}</div>'
+                content = f'<div class="error">{html.escape(str(e))}</div>'
             except Exception as e:
                 logger.exception("Substack analysis failed")
-                content = f'<div class="error">Error: {e}</div>'
+                content = f'<div class="error">Something went wrong. Try again later.</div>'
 
     return build_page(read_cache(), content=content, url_value=url, text_value=text)
 
