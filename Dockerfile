@@ -10,4 +10,5 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 WORKDIR /app
 EXPOSE 80
-CMD ["gunicorn", "-w", "1", "--threads", "4", "-b", "0.0.0.0:80", "--access-logfile", "-", "--error-logfile", "-", "app:app"]
+# default access format but with the tunnel's Cf-Connecting-Ip header in place of %(h)s (the tunnel container's IP)
+CMD ["gunicorn", "-w", "1", "--threads", "4", "-b", "0.0.0.0:80", "--access-logfile", "-", "--error-logfile", "-", "--access-logformat", "%({cf-connecting-ip}i)s %(l)s %(u)s %(t)s \"%(r)s\" %(s)s %(b)s \"%(f)s\" \"%(a)s\"", "app:app"]

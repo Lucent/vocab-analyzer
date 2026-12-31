@@ -1,24 +1,18 @@
 name: vocab-analyzer
 
-x-logging: &logging
-  driver: local
-  options:
-    max-size: 100m
-    max-file: 5
+x-hardened: &hardened
+  read_only: true
+  cap_drop:
+    - ALL
+  tmpfs:
+    - /tmp
 
 services:
   app:
+    <<: *hardened
     build: .
     restart: unless-stopped
-    read_only: true
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    tmpfs:
-      - /tmp
-    logging: *logging
-    user: "1000:1000"
+    user: www-data
     sysctls:
       - net.ipv4.ip_unprivileged_port_start=80   # lets the unprivileged user bind :80
     environment:
@@ -30,20 +24,18 @@ services:
     volumes:
       - ./public:/app:ro
       - ./data:/app/data
+    cpus: 1
+    mem_limit: 1g
+    pids_limit: 256
 
   tunnel:
-    image: cloudflare/cloudflared:latest
+    <<: *hardened
+    image: cloudflare/cloudflared
     restart: unless-stopped
-    read_only: true
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    tmpfs:
-      - /tmp
-    logging: *logging
     depends_on:
       - app
     command: tunnel run --token ${TUNNEL_TOKEN}
     environment:
       - TUNNEL_TOKEN=${TUNNEL_TOKEN}
+    pids_limit: 128
+    mem_limit: 256m
